@@ -1,0 +1,123 @@
+---
+title: "Dimension reduction"
+output: 
+rmarkdown::html_vignette: 
+fig_width: 7 
+fig_height: 8 
+vignette: >
+  %\VignetteIndexEntry{Dimension reduction}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+params:
+    dir: ''
+    out: 'out'
+---
+<style>
+p.caption {
+  font-size: 1.5em;
+}
+</style>
+```{r, include = FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>"
+)
+```
+
+The goal of this vingette is to produce a UMAP (Uniform Manifold Approximation and Projection for Dimension Reduction). This is a method of reducing high complexity data (such as spatial data) while preserving information. This vingette runs PCA to get an initial reduced dimension dataset, then run UMAP on the leading PCs.
+
+First the data and requisite packages are loaded
+
+```{r loading}
+library(uwot)
+library(irlba)  
+library(viridis)
+
+dir <- params$dir
+out <- params$out
+
+# load data:
+# note these files are for convenience during analysis, and are not a NanoString-supported format
+#mydir <- "../out_tissue"
+mydir <- paste0(dir, "/", out)
+norm <- readRDS(paste0(mydir, "/processed_data/norm.RDS"))
+metadata <- readRDS(paste0(mydir, "/processed_data/metadata.RDS"))
+```
+
+Now we run PCA and UMAP. For smaller plex studies, UMAP can be run directly on the normalized count data.
+This performs a square root transformatoin on the data before running the PCA.
+
+```{r prepforumap}
+tempumapfileloc <-  paste0(mydir, "/processed_data/um.RDS")
+if (!file.exists(tempumapfileloc)) {
+  # run PCA:
+  pc <- irlba::prcomp_irlba(sqrt(norm), n = 25)$x
+
+  # run UMAP:
+  um <- uwot::umap(pc, n_neighbors = 40, spread = 1, min_dist = 0.1, metric = "cosine")
+  rownames(um) <- rownames(norm)
+  
+  # save:
+  saveRDS(um, tempumapfileloc)
+} else {
+  um <- readRDS(tempumapfileloc)
+}
+
+# plot it:
+par(mar = c(0,0,0,0))
+plot(um, pch = 16, cex = 0.1, col = "dodgerblue4")
+```
+
+The UMAP projection is useful for data exploration and QC. 
+
+Below it shows UMAPS coloured by
+To begin, it's worth seeing how important study variables like tissue and slide ID project:
+
+```{r plots}
+# random point order so no tissue or slide is on top by default:
+o <- sample(1:nrow(um))
+
+par(mar = c(0,0,2,0))
+
+```
+
+```{r}
+
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+
+um_df <- dplyr::bind_cols(as.data.frame(um[o, ]), 
+                          as.factor(metadata$tissue[o]),
+                          as.factor(metadata$slide_ID[o]),
+                          log2(metadata$nCount_RNA)[o],
+                          log2(1 + metadata$Mean.PanCK)[o]) %>%
+  drop_na() %>%
+  rename(x = V1, 
+         y = V2, 
+         tissue = ...3, 
+         slide_id= ...4, 
+         total_counts = ...5, 
+         MeanPanCK  = ...6)
+
+ggplot(um_df, aes(x, y, colour = tissue)) + 
+  geom_point(size = 0.01) + 
+  ggtitle("By Run Tissue Name")
+
+#ggplot(um_df, aes(x, y, colour = slide_id)) + 
+#  geom_point(size = 0.01) + 
+#  ggtitle("By Slide ID")
+
+ggplot(um_df, aes(x, y, colour = total_counts)) + 
+  geom_point(size = 0.01) + 
+  ggtitle("By Total Counts") + scale_color_viridis(option ="turbo")
+
+ggplot(um_df, aes(x, y, colour = MeanPanCK)) + 
+  geom_point(size = 0.01) + 
+  ggtitle("By PanCK") +
+  scale_color_viridis(option ="turbo")
+
+```
+
+The above plots show how technical factors influence the data. 
+We see that the slides overlap nicely, which is reassuring for the absense of batch effects.

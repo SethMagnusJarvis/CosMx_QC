@@ -1,0 +1,293 @@
+---
+title: "Cell typing"
+output: 
+rmarkdown::html_vignette: 
+fig_width: 7 
+fig_height: 8 
+vignette: >
+  %\VignetteIndexEntry{Cell typing}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+params:
+    dir: ''
+    out: 'out'
+    refurl: ''
+---
+<style>
+p.caption {
+  font-size: 1.5em;
+}
+</style>
+```{r, include = FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>"
+)
+```
+
+
+## Introduction
+
+This is a basic cell typing workthrough. I have refined it based on outputs, and can refine it further if there is anything which seems to be an obvious outlier.
+
+For more details on cell typing, see these resources:
+
+- [Short review of cell typing algorithms](https://nanostring-biostats.github.io/CosMx-Analysis-Scratch-Space/posts/cell-typing-basics/)
+- [Insitutype FAQs](https://github.com/Nanostring-Biostats/InSituType/blob/main/FAQs.md)
+- [Insitutype vignettes](https://github.com/Nanostring-Biostats/InSituType/tree/main/vignettes)
+- [Insitutype preprint](https://www.biorxiv.org/content/10.1101/2022.10.19.512902v1)
+
+
+## Cell typing preparation
+
+Insitutype offers 3 approaches to cell typing:
+
+- Unsupervised clustering: discover cell types de novo without reference to prior data or biological knowledge. 
+- Supervised cell typing: start with "reference profiles" - a matrix of expected gene expression in each cell type - from prior data. Assign your cells to whichever reference cell type they resemble best.
+- Semi-supervised cell typing: assign cells to reference cell types as in supervised mode, but discover new clusters at the same time. 
+
+This example runs in semi-supervised mode, using the CosMX 6k derived kidney data that can be found on the Nanostring github:
+
+- [Cell profiles derived from CosMx](https://github.com/Nanostring-Biostats/CosMx-Cell-Profiles)
+
+If desired I can run it entirely in the supervised mode. As I don't believe you are expecting many novel/untyped cell types e.g. tumor cells, this may make some sense. I could run the unsupervised clustering if desired, although I don't know what the immediate utility would be.
+
+First data and required packages are loaded
+
+```{r loading}
+library(pheatmap)
+library(InSituType)
+
+dir <- params$dir
+out <- params$out
+refurl <- params$refurl
+
+#dir <- "../data"
+#out <- "out"
+#refurl <- "https://raw.githubusercontent.com/Nanostring-Biostats/CosMx-Cell-Profiles/main/Human/Brain_6k/Brain_6k.profiles.csv"
+
+
+mydir <- paste0(dir, "/", out)
+
+
+# load CosMx data:
+# note these Rmd files are for convenience during analysis, and are not a NanoString-supported format
+#mydir <- "../out_tissue"
+metadata <- readRDS(paste0(mydir, "/processed_data/metadata.RDS")) 
+counts <- readRDS(paste0(mydir, "/processed_data/counts.RDS")) 
+negcounts <- readRDS(paste0(mydir, "/processed_data/negcounts.RDS")) 
+um <- readRDS(paste0(mydir, "/processed_data/um.RDS"))
+xy <- readRDS(paste0(mydir, "/processed_data/xy.RDS"))
+```
+
+Next we'll download a reference profile matrix from a previous CosMx experiment:
+
+```{r getreference}
+refprofiles <- read.csv(refurl, row.names = 1, header = TRUE)
+refprofiles <- refprofiles[is.element(rownames(refprofiles), colnames(counts)), ]
+pheatmap::pheatmap(sweep(refprofiles, 1, pmax(apply(refprofiles, 1, max), 0.2), "/"), 
+                   col = colorRampPalette(c("white", "darkblue"))(100))
+
+```
+
+## Initial cell typing 
+
+Next we'll use Insitutype to assign our cells to these previously-published cell types,
+while looking for 6 new clusters (it's usually advisable to overcluster at first):
+
+```{r runinsitutype semi}
+insitutypefileloc <- paste0(mydir, "/processed_data/insitutype_semi_initial_results.RDS")
+if (!file.exists(insitutypefileloc)) {
+  set.seed(0)
+  res <- InSituType::insitutype(x = counts, 
+                               neg = Matrix::rowMeans(negcounts), 
+                               reference_profiles = refprofiles,
+                               update_reference_profiles = FALSE,
+                               n_clust = 6)
+  saveRDS(res, file = insitutypefileloc)
+} else {
+  res <- readRDS(insitutypefileloc)
+}
+```
+
+
+First we choose cell type colors. This has currently been automated, although I can manually change it to specify if desired.
+
+```{r choosecolors semi}
+cols <- InSituType::colorCellTypes(freqs = table(res$clust), palette = "brewers")
+str(cols)
+cols[c("Endothelial", "Fibroblast", "B.cell")]
+```
+
+## QC of cell typing results
+
+Now we enter the crucial QC phase. Below we'll print out a variety of QC plots and discuss their interpretation. 
+We start with UMAP and "flightpath" plots. Flightpath plots are specific to methods like Insitutype which score every cell's probability of belonging to every cluster. 
+They show the tendency of different cell types to be confused with each other. 
+
+
+```{r qcplots semi, fig.dim=c(6,6)}
+# flightpath
+flightpath <- InSituType::flightpath_layout(logliks = res$logliks, profiles = res$profiles)
+par(mar = c(0,0,0,0))
+plot(flightpath$cellpos, pch = 16, cex = 0.2, col = cols[res$clust])
+text(flightpath$clustpos[, 1], flightpath$clustpos[, 2], rownames(flightpath$clustpos), cex = 0.7)
+# umap
+plot(um, pch = 16, cex = 0.1, col = cols[res$clust])
+for (cell in unique(res$clust)) {
+  clust_cell <- res$clust == cell
+  um_df <- as.data.frame(um)[clust_cell,]
+  text(median(um_df[,1]), median(um_df[, 2]), cell, cex = 0.7)  
+}
+# xy space:
+plot(xy, pch = 16, cex = 0.1, col = cols[res$clust], asp = 1)  
+# (to actually get a good look, print to a png to examine the full xy space in high res)
+if (FALSE) {
+  png(paste0(mydir, "/results/cell_type_map.png"), 
+      width = diff(range(xy[,1]))*.7, height = diff(range(xy[,2]))*.7, units = "in", 
+      res = 500)  # res of 400 is pretty good; 600 is publication-quality
+  par(mar = c(0,0,0,0))
+  plot(xy, pch = 16, col = cols[res$clust], cex = 0.1,
+       xlab = "", ylab = "", xaxt = "n", yaxt = "n", asp = 1)
+  legend("topright", pch = 16, col = cols, legend = names(cols), cex = 0.5)
+  dev.off()
+}
+```
+
+Next we draw a heatmap of the cluster profiles. These are helpful for confirming that clusters have the expected marker genes, or for understanding what cell types unknown clusters are. It's often useful to print out a very long pdf of this heatmap in which every gene name is visible. 
+
+```{r heatmap semi}
+# profiles heatmap
+#pdf(paste0(mydir, "/results/celltypeprofiles.pdf"), height = 20)
+pheatmap::pheatmap(sweep(res$profiles, 1, pmax(apply(res$profiles, 1, max), 0.2), "/")[apply(res$profiles, 1, max) > 0.2, ],  
+                   fontsize_row = 4,
+                   col = colorRampPalette(c("white", "darkblue"))(100))  
+#dev.off()
+# (the use of pmax(..., 0.2) prevents genes with very low signal in all cell types from appearing exciting)
+```
+
+And finally, we'll want to see every cell type's spatial spread. These plots are directly output to 
+
+```{r spatialplots semi, eval = FALSE}
+for (cell in unique(res$clust)) {
+  png(paste0(mydir, "/results/celltypev1_", cell, ".png"), 
+      width = diff(range(xy[,1]))*.7, height = diff(range(xy[,2]))*.7, units = "in", 
+      res = 400)  # res of 400 is pretty good; 600 is publication-quality
+  par(mar = c(0,0,0,0))
+  plot(xy, pch = 16, col = scales::alpha(cols[res$clust], 0.3), cex = 0.1,
+       xlab = "", ylab = "", xaxt = "n", yaxt = "n")
+  points(xy[res$clust == cell, ], pch = 16, cex = 0.1, col = "black")
+  legend("top", legend = cell)
+  dev.off()
+}
+```
+
+```{r save semi}
+# save the whole insitutype result:
+saveRDS(res, file = paste0(mydir, "/processed_data/insitutype_semi_initial_results.RDS"))
+
+# save the vector of cluster assignments:
+saveRDS(res$clust, file = paste0(mydir, "/processed_data/celltype_semi.RDS"))
+```
+
+## Supervised cell-typing
+
+This section performs fully supervised cell typing:
+
+```{r runinsitutype supervised}
+insitutypefileloc <- paste0(mydir, "/processed_data/insitutype_supervised_initial_results.RDS")
+if (!file.exists(insitutypefileloc)) {
+  set.seed(0)
+  res <- InSituType::insitutype(x = counts, 
+                               neg = Matrix::rowMeans(negcounts), 
+                               reference_profiles = refprofiles,
+                               update_reference_profiles = FALSE,
+                               n_clusts=0)
+  saveRDS(res, file = insitutypefileloc)
+} else {
+  res <- readRDS(insitutypefileloc)
+}
+```
+
+
+First we choose cell type colors. This has currently been automated, although I can manually change it to specify if desired.
+
+```{r choosecolors supervised}
+cols <- InSituType::colorCellTypes(freqs = table(res$clust), palette = "brewers")
+str(cols)
+cols[c("Endothelial", "Fibroblast", "B.cell")]
+```
+
+## QC of cell typing results
+
+Now we enter the crucial QC phase. Below we'll print out a variety of QC plots and discuss their interpretation. 
+We start with UMAP and "flightpath" plots. Flightpath plots are specific to methods like Insitutype which score every cell's probability of belonging to every cluster. 
+They show the tendency of different cell types to be confused with each other. 
+
+
+```{r qcplots supervised, fig.dim=c(6,6)}
+# flightpath
+flightpath <- InSituType::flightpath_layout(logliks = res$logliks, profiles = res$profiles)
+par(mar = c(0,0,0,0))
+plot(flightpath$cellpos, pch = 16, cex = 0.2, col = cols[res$clust])
+text(flightpath$clustpos[, 1], flightpath$clustpos[, 2], rownames(flightpath$clustpos), cex = 0.7)
+# umap
+plot(um, pch = 16, cex = 0.1, col = cols[res$clust])
+for (cell in unique(res$clust)) {
+  clust_cell <- res$clust == cell
+  um_df <- as.data.frame(um)[clust_cell,]
+  text(median(um_df[,1]), median(um_df[, 2]), cell, cex = 0.7)  
+}
+# xy space:
+plot(xy, pch = 16, cex = 0.1, col = cols[res$clust], asp = 1)  
+# (to actually get a good look, print to a png to examine the full xy space in high res)
+if (FALSE) {
+  png(paste0(mydir, "/results/cell_type_map.png"), 
+      width = diff(range(xy[,1]))*.7, height = diff(range(xy[,2]))*.7, units = "in", 
+      res = 500)  # res of 400 is pretty good; 600 is publication-quality
+  par(mar = c(0,0,0,0))
+  plot(xy, pch = 16, col = cols[res$clust], cex = 0.1,
+       xlab = "", ylab = "", xaxt = "n", yaxt = "n", asp = 1)
+  legend("topright", pch = 16, col = cols, legend = names(cols), cex = 0.5)
+  dev.off()
+}
+```
+
+
+Next we draw a heatmap of the cluster profiles. These are helpful for confirming that clusters have the expected marker genes,
+or for understanding what cell types unknown clusters are. It's often useful to print out a very long pdf of this heatmap in
+which every gene name is visible. Here I am both printing it, and outputting a PDF so all the gene names are hopefully ledgible. 
+
+```{r heatmap supervised}
+# profiles heatmap
+#pdf(paste0(mydir, "/results/celltypeprofiles.pdf"), height = 20)
+pheatmap::pheatmap(sweep(res$profiles, 1, pmax(apply(res$profiles, 1, max), 0.2), "/")[apply(res$profiles, 1, max) > 0.2, ],  
+                   fontsize_row = 4,
+                   col = colorRampPalette(c("white", "darkblue"))(100))  
+#dev.off()
+# (the use of pmax(..., 0.2) prevents genes with very low signal in all cell types from appearing exciting)
+```
+
+And finally, we'll want to see every cell type's spatial spread. These plots are directly output to the folder, rather than appearing in this document, as it works a cell type at a time.
+
+```{r spatialplots supervised, eval = FALSE}
+for (cell in unique(res$clust)) {
+  png(paste0(mydir, "/results/celltypsupev1_", cell, ".png"), 
+      width = diff(range(xy[,1]))*.7, height = diff(range(xy[,2]))*.7, units = "in", 
+      res = 400)  # res of 400 is pretty good; 600 is publication-quality
+  par(mar = c(0,0,0,0))
+  plot(xy, pch = 16, col = scales::alpha(cols[res$clust], 0.3), cex = 0.1,
+       xlab = "", ylab = "", xaxt = "n", yaxt = "n")
+  points(xy[res$clust == cell, ], pch = 16, cex = 0.1, col = "black")
+  legend("top", legend = cell)
+  dev.off()
+}
+```
+
+```{r save supervised}
+# save the whole insitutype result:
+saveRDS(res, file = paste0(mydir, "/processed_data/insitutype_results_supervised.RDS"))
+
+# save the vector of cluster assignments:
+saveRDS(res$clust, file = paste0(mydir, "/processed_data/celltype_supervised.RDS"))
+```
